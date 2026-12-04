@@ -1,0 +1,108 @@
+name: Publish Flatpak Repository
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '50 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-flatpak:
+    name: Build Flatpak Repo & Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Flatpak, flatpak-builder, and AppStream tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+
+      - name: Fetch latest YTD4j release metadata and Flatpak manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work
+          LATEST_TAG="$(gh release view --repo unnatx-labs/YTD4j --json tagName --jq .tagName)"
+          VER="${LATEST_TAG#v}"
+          TAR_NAME="YTD4j-${VER}-linux-x64-portable.tar.gz"
+          SHA="$(curl -fsSL "https://github.com/unnatx-labs/YTD4j/releases/download/${LATEST_TAG}/SHA256SUMS.txt" | awk -v f="${TAR_NAME}" '$2 == f {print $1}')"
+          if [[ -z "${SHA}" ]]; then
+            echo "Could not find SHA-256 for ${TAR_NAME}" >&2
+            exit 1
+          fi
+          echo "Building Flatpak for YTD4j ${VER} (sha256=${SHA})"
+
+          curl -fsSL "https://raw.githubusercontent.com/unnatx-labs/YTD4j/main/packaging/flatpak/io.github.unnatx_labs.YTD4j.desktop" -o work/io.github.unnatx_labs.YTD4j.desktop
+          curl -fsSL "https://raw.githubusercontent.com/unnatx-labs/YTD4j/main/packaging/flatpak/io.github.unnatx_labs.YTD4j.metainfo.xml" -o work/io.github.unnatx_labs.YTD4j.metainfo.xml
+          curl -fsSL "https://raw.githubusercontent.com/unnatx-labs/YTD4j/main/packaging/flatpak/io.github.unnatx_labs.YTD4j.yml" -o work/io.github.unnatx_labs.YTD4j.yml
+
+          sed -i "s|releases/download/v[^/]*/YTD4j-[^/]*-linux-x64-portable.tar.gz|releases/download/${LATEST_TAG}/${TAR_NAME}|g" work/io.github.unnatx_labs.YTD4j.yml
+          sed -i "s|sha256: [a-f0-9]*|sha256: ${SHA}|g" work/io.github.unnatx_labs.YTD4j.yml
+
+          desktop-file-validate work/io.github.unnatx_labs.YTD4j.desktop
+          appstreamcli validate --no-net work/io.github.unnatx_labs.YTD4j.metainfo.xml
+
+      - name: Build Flatpak OSTree repository and standalone .flatpak bundle
+        run: |
+          mkdir -p site/repo
+          cd work
+          flatpak-builder \
+            --user \
+            --force-clean \
+            --disable-rofiles-fuse \
+            --repo=../site/repo \
+            build-dir \
+            io.github.unnatx_labs.YTD4j.yml
+
+          flatpak build-update-repo --prune ../site/repo
+          flatpak build-bundle \
+            ../site/repo \
+            ../site/YTD4j.flatpak \
+            io.github.unnatx_labs.YTD4j \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+
+          ls -lh ../site/YTD4j.flatpak
+
+      - name: Write .flatpakrepo descriptor and landing page
+        run: |
+          cat > site/unnatx-labs.flatpakrepo <<'EOF'
+          [Flatpak Repo]
+          Title=unnatx-labs Flatpak Repository
+          Url=https://unnatx-labs.github.io/flatpak-repo/repo
+          Homepage=https://github.com/unnatx-labs
+          Comment=Official Flatpak repository for open-source applications by unnatx-labs
+          NoGPGVerify=true
+          EOF
+          cp index.html site/index.html
+          touch site/.nojekyll
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    name: Deploy Flatpak Repository to GitHub Pages
+    needs: build-flatpak
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
